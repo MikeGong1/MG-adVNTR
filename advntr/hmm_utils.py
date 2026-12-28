@@ -221,16 +221,16 @@ def get_flanking_regions_matching_rate(vpath, sequence, left_flank, right_flank)
             break
         prev_state = state
     for i in range(len(visited_states)):
-        if 'start' in state or 'end' in state:
+        if 'start' in visited_states[i] or 'end' in visited_states[i]:
             continue
         hmm_state = int(visited_states[i].split("_")[0][1:])
         if visited_states[i].endswith('prefix') and hmm_state < 35:
-            if is_match_state(visited_states[i]) and sequence[seq_index] == right_flank[hmm_index - 1]:
+            if is_match_state(visited_states[i]) and sequence[seq_index] == right_flank[hmm_state - 1]:
                 right_flanking_matches += 1
             if is_emitting_state(visited_states[i]):
                 right_flanking_basepairs += 1
         if visited_states[i].endswith('suffix') and max_hmm_index - hmm_state < 35:
-            if is_match_state(visited_states[i]) and sequence[seq_index] == left_flank[-(max_hmm_index - hmm_index + 1)]:
+            if is_match_state(visited_states[i]) and sequence[seq_index] == left_flank[-(max_hmm_index - hmm_state + 1)]:
                 left_flanking_matches += 1
             if is_emitting_state(visited_states[i]):
                 left_flanking_basepairs += 1
