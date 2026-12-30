@@ -1,96 +1,49 @@
-[![install with bioconda](https://img.shields.io/badge/install%20with-bioconda-brightgreen.svg?style=flat-square)](http://bioconda.github.io/recipes/advntr/README.html)
-[![Anaconda-Server Badge](https://anaconda.org/bioconda/advntr/badges/downloads.svg)](https://anaconda.org/bioconda/advntr)
-[![Documentation Status](https://readthedocs.org/projects/pip/badge/?version=stable)](http://pip.pypa.io/en/stable/?badge=stable)
+# MGadVNTR
 
-adVNTR - A tool for genotyping VNTRs
-------------------------------------
-[adVNTR](https://github.com/mehrdadbakhtiari/adVNTR/) is a tool for genotyping Variable Number Tandem Repeats (VNTR)
-from sequence data. It works with both NGS short reads (Illumina HiSeq) and SMRT reads (PacBio) and finds
-diploid repeating counts for VNTRs and identifies possible mutations in the VNTR sequences.
+VNTR genotyping based on adVNTR 1.5.0. Accelerates HMM decoding, reuses model catalogs and reduces CRAM extraction overhead.
 
-[code-adVNTR](https://github.com/mehrdadbakhtiari/adVNTR/tree/enhanced_hmm), a tool specialized in detecting small indel variants within motifs using short reads is now available. 
-It utilizes multiple motif HMMs to identify small variants within motifs and estimate diploid repeat counts for VNTRs in coding regions.
-For more details, please check out this [link](https://github.com/mehrdadbakhtiari/adVNTR/tree/enhanced_hmm).
+This repository builds on [mehrdadbakhtiari/adVNTR](https://github.com/mehrdadbakhtiari/adVNTR). See the [baseline documentation](https://github.com/MikeGong1/MGadVNTR/blob/9dcbc2f3c9273e240969db5730d2c3ecde4c1c94/README.md) and the [MG source revision](https://github.com/MikeGong1/MGadVNTR/tree/508124cab8e92ae0f86dcc8b28a432d179d52753) for the two code snapshots.
 
-Installation
-------------
-If you are using the conda packaging manager (e.g. [miniconda](https://docs.conda.io/en/latest/miniconda.html) or anaconda),
-you can install adVNTR from the [bioconda  channel](https://bioconda.github.io/):
+## What changed
 
-    conda config --add channels bioconda
-    conda install -c conda-forge -c bioconda advntr
+- [pomegranate/read_decoder.pxi](pomegranate/read_decoder.pxi) — Uses specialized CPU paths to decode read sequences while retaining the original flanking-match decision.
+- [advntr/decoder_catalog.py](advntr/decoder_catalog.py) — Stores reusable matcher data. The uncached path constructs the models during the run.
+- [scripts/cpu/unmapped.cpp](scripts/cpu/unmapped.cpp) — Groups consecutive read names and resolves conflicting copies before FASTA output. The filter also checks input and output errors.
 
-adVNTR could be invoked from command line with ``advntr``
+## Performance and memory
 
-Alternatively, you can install dependencies and [install the adVNTR from source](http://advntr.readthedocs.io/en/latest/installation.html#install-from-source-not-recommended).
+One 5 Mb multi-reference CRAM test with 29 targets on Xeon Platinum 8358, one logical CPU and one thread. Two runs per configuration in opposite order. Wall time includes extraction, filtering and calling. RSS is the highest process peak per configuration. The candidate used an HTSlib 1.25 extractor and a 1.9-compatible window reader. These timings predate the additional filter I/O checks. Rebuild the bundled pomegranate extension and native filter as part of the 1.5.0 environment before testing the optimized path. See MG.md for reader requirements.
 
+These measurements come from development builds. Unless specified otherwise, elapsed time and peak RSS are medians across runs. A fresh build can differ with the compiler, linked libraries and input. Times are wall-clock seconds. Speedup is baseline time divided by MG time. Peak RSS is in MiB. Negative RSS changes indicate savings.
 
-Data Requirements
------------------
-In order to genotype VNTRs, you need to either train models for loci of interest or use pre-trained models (recommended):
-* To run adVNTR on trained VNTR models:
-    - Download [vntr_data_recommended_loci.zip](https://cseweb.ucsd.edu/~mbakhtia/adVNTR/vntr_data_recommended_loci.zip)
-    and extract it inside the project directory. This includes a set of pre-trained VNTR models in hg19 for Illumina (6719 loci)
-    and Pacbio (8960 loci) sequencing data. You can use [vntr_data_recommended_loci_hg38.zip](https://cseweb.ucsd.edu/~mbakhtia/adVNTR/vntr_data_recommended_loci_hg38.zip) for VNTRs in GRCh38.
-    - You can also download and use [vntr_data_genic_loci.zip](https://cseweb.ucsd.edu/~mbakhtia/adVNTR/vntr_data_genic_loci.zip)
-    for 158522 VNTRs in hg19 that results in having much longer running time.
+| Workload | Baseline (s) | MG (s) | Speedup | Baseline RSS | MG RSS | RSS change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.5.0 vs on-demand models | 81.407 | 7.397 | 11.01× | 1830.59 | 543.96 | -70.3% |
+| 1.5.0 vs existing catalog | 81.407 | 4.937 | 16.49× | 1830.59 | 544.06 | -70.3% |
 
-Alternatively, you can add model for custom VNTR. See [Add Custom VNTR](http://advntr.readthedocs.io/en/latest/tutorial.html#add-custom-vntr-label) for more information about training models for custom VNTRs.
+## Result agreement and limits
 
-[Optional] For faster genotyping with adVNTR-NN, pretrained neural network models can be downloaded from [here](https://drive.google.com/drive/folders/1xeIoaE_iX4JojfKjlUkqXQ0iONPR5Zax?usp=sharing).
+All six runs matched the complete VCF, extracted FASTA, keywords, filter output and 953 decoded paths. The cached row includes loading but excludes the one-time 927.85 s spent building the larger 8,891-model catalog. The separate mg-stream branch reduces temporary files. Its throughput and peak memory can be worse. Neither that experiment nor the alternative flanking-match fix is part of these comparisons.
 
-Execution:
-----------
-Use following command to see the help for running the tool.
+## Quick start
 
-    advntr --help
+Run these commands in an environment with the [upstream prerequisites](https://github.com/MikeGong1/MGadVNTR/blob/9dcbc2f3c9273e240969db5730d2c3ecde4c1c94/README.md). Replace example paths with your own.
 
-The program outputs the RU count genotypes of trained VNTRs. To specify a single VNTR by its ID use ``--vntr_id <id>`` option.
-The list of some known VNTRs and their ID is available at [Disease-linked-VNTRs page](https://github.com/mehrdadbakhtiari/adVNTR/wiki/Disease-linked-VNTRs) in wiki.
-
-See the demo below or [Quickstart](http://advntr.readthedocs.io/en/latest/quickstart.html) page to see an example
-data set with step-by-step genotyping commands.
-
-Demo input in BAM format
-------------------------
-* ``--alignment_file`` specifies the alignment file containing mapped and unmapped reads:
-
-```sh
-    advntr genotype --alignment_file aligned_illumina_reads.bam --working_directory ./log_dir/
+```bash
+git clone --branch mg-optimized https://github.com/MikeGong1/MGadVNTR.git
+cd MGadVNTR
+python -m pip install .
+advntr --help
 ```
 
-* With ``--pacbio``, adVNTR assumes the alignment file contains PacBio sequencing data:
+[Build and usage notes](MG.md) · [Source changes](https://github.com/MikeGong1/MGadVNTR/compare/9dcbc2f3c9273e240969db5730d2c3ecde4c1c94...508124cab8e92ae0f86dcc8b28a432d179d52753)
 
-```sh
-    advntr genotype --alignment_file aligned_pacbio_reads.bam --working_directory ./log_dir/ --pacbio
-```
+## License
 
-* Use ``--frameshift`` to find the possible frameshifts in VNTR:
+See the [upstream license](LICENSE). MITNC applies only to separately licensable original MG contributions, including the new documentation and benchmark commentary. Upstream materials, third-party components, and rights already granted remain governed by their existing terms. See [MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MG.txt) for the exclusion and its scope.
 
-```sh
-    advntr genotype --alignment_file aligned_illumina_reads.bam --working_directory ./log_dir/ --frameshift
-```
+## Citation
 
-Documentation:
---------------
-Documentation is available at [advntr.readthedocs.io](http://advntr.readthedocs.io).
+Please cite the original method and identify the software revision used in your analysis. For this MG source snapshot, cite [MikeGong1, MGadVNTR (2026), 508124cab8e9](https://github.com/MikeGong1/MGadVNTR/tree/508124cab8e92ae0f86dcc8b28a432d179d52753). [CITATION.cff](CITATION.cff) contains the software citation.
 
-See [Quickstart](http://advntr.readthedocs.io/en/latest/quickstart.html) page to see an example data set with step-by-step genotyping commands.
-
-Citation:
----------
-- code-adVNTR:
-
-    Jonghun Park, Mehrdad Bakhtiari, Bernt Popp, Michael Wiesener, Vineet Bafna.
-    <b>[Detecting tandem repeat variants in coding regions using code-adVNTR](https://doi.org/10.1016/j.isci.2022.104785) </b> iScience vol. 25,8 104785. (2022),
-
-- adVNTR-NN (v1.4.0):
-
-    Mehrdad Bakhtiari, Jonghun Park, Yuan-Chun Ding, Sharona Shleizer-Burko, Susan L. Neuhausen, Bjarni V. Halldorsson, 
-    Kari Stefansson, Melissa Gymrek, Vineet Bafna. <b>[Variable Number Tandem Repeats mediate the expression of proximal genes](https://doi.org/10.1038/s41467-021-22206-z) </b> 
-    Nature Communications 12, 2075 (2021).
-
-- Original publication (adVNTR):
-
-    Bakhtiari, M., Shleizer-Burko, S., Gymrek, M., Bansal, V. and Bafna, V., 2018. 
-    <b>[Targeted genotyping of variable number tandem repeats with adVNTR](https://genome.cshlp.org/content/28/11/1709). </b> Genome research vol. 28,11 (2018)
+- [Bakhtiari et al. Targeted genotyping of variable number tandem repeats with adVNTR. Genome Research, 2018](https://doi.org/10.1101/gr.235119.118)
