@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+base=$(cd "$(dirname "$0")" && pwd -P)
+environment="${CONDA_PREFIX:?Activate the adVNTR environment}"
+export PATH="$base:$environment/bin:$PATH" PYTHONPATH="$base/lib" PYTHONDONTWRITEBYTECODE=1
+# 此安装的 conda 激活脚本实际使用 Theano，直接调用解释器不会触发激活脚本。
+export KERAS_BACKEND=theano ADVNTR_CPU_EXTRACT="$base/advntr-unmapped"
+exec "$environment/bin/python" -s -B "$environment/bin/advntr" "$@"

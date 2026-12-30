@@ -489,6 +489,25 @@ cdef class HiddenMarkovModel( GraphModel ):
             for end, probability, pseudocount, group in edges:
                 self.add_transition( a, end, probability, pseudocount, group )
 
+    def transition_rows(self):
+        """Return nonzero probabilities in state index order for read matchers."""
+        cdef int i, k, m = len(self.states)
+        cdef numpy.ndarray logp = numpy.empty(self.out_edge_count[m], dtype=numpy.float64)
+        cdef double* values = <double*>logp.data
+        for k in range(self.out_edge_count[m]):
+            values[k] = self.out_transition_log_probabilities[k]
+        # Use the same NumPy exp as dense_transition_matrix; absent edges
+        # are -inf there and have probability zero.
+        probabilities = numpy.exp(logp)
+        rows = []
+        for i in range(m):
+            row = {}
+            for k in range(self.out_edge_count[i], self.out_edge_count[i+1]):
+                if probabilities[k] != 0.:
+                    row[self.out_transitions[k]] = probabilities[k]
+            rows.append(row)
+        return rows
+
     def dense_transition_matrix( self ):
         """Returns the dense transition matrix.
 
@@ -606,9 +625,10 @@ cdef class HiddenMarkovModel( GraphModel ):
         None
         """
 
-        other.name = "{}{}{}".format( prefix, other.name, suffix )
-        for state in other.states:
-            state.name = "{}{}{}".format( prefix, state.name, suffix )
+        if prefix or suffix:
+            other.name = "{}{}{}".format( prefix, other.name, suffix )
+            for state in other.states:
+                state.name = "{}{}{}".format( prefix, state.name, suffix )
 
         self.graph = networkx.union( self.graph, other.graph )
         self.add_transition( self.end, other.start, 1.00 )
@@ -889,40 +909,22 @@ cdef class HiddenMarkovModel( GraphModel ):
         # Create a sparse representation of the tied states in the model. This
         # is done in the same way of the transition, by having a vector of
         # counts, and a vector of the IDs that the state is tied to.
-        self.tied_state_count = <int*> calloc( self.silent_start+1, sizeof(int) )
-        for i in range( self.silent_start+1 ):
-            self.tied_state_count[i] = 0
-
-        for i in range( self.silent_start ):
-            for j in range( self.silent_start ):
-                if i == j:
-                    continue
-                if self.states[i].distribution is self.states[j].distribution:
-                    self.tied_state_count[i+1] += 1
-
-        for i in range( 1, self.silent_start+1 ):
-            self.tied_state_count[i] += self.tied_state_count[i-1]
-
-        self.tied = <int*> calloc( self.tied_state_count[self.silent_start], sizeof(int) )
-        for i in range( self.tied_state_count[self.silent_start] ):
-            self.tied[i] = -1
-
-        for i in range( self.silent_start ):
-            for j in range( self.silent_start ):
-                if i == j:
-                    continue
-
-                if self.states[i].distribution is self.states[j].distribution:
-                    # Begin at the first index which belongs to state i...
-                    start = self.tied_state_count[i]
-
-                    # Find the first non -1 entry in order to put our index.
-                    while self.tied[start] != -1:
-                        start += 1
-
-                    # Now that we've found a non -1 entry, put the index of the
-                    # state which this state is tied to in!
+        # Keep the identity (not equality) and iteration order of the two
+        # original quadratic scans. Each group is already in ascending order.
+        by_identity = {}
+        for i in range(self.silent_start):
+            by_identity.setdefault(id(self.states[i].distribution), []).append(i)
+        self.tied_state_count = <int*> calloc(self.silent_start + 1, sizeof(int))
+        for i in range(self.silent_start):
+            members = by_identity[id(self.states[i].distribution)]
+            self.tied_state_count[i+1] = self.tied_state_count[i] + len(members) - 1
+        self.tied = <int*> calloc(self.tied_state_count[self.silent_start], sizeof(int))
+        for i in range(self.silent_start):
+            start = self.tied_state_count[i]
+            for j in by_identity[id(self.states[i].distribution)]:
+                if i != j:
                     self.tied[start] = j
+                    start += 1
 
         # Unpack the state weights
         self.state_weights = numpy.zeros( self.silent_start )
@@ -1075,9 +1077,10 @@ cdef class HiddenMarkovModel( GraphModel ):
             keys = []
             for state in states:
                 keys.extend( state.distribution.keys() )
-            self.keymap = [{ key: i for i, key in enumerate(set(keys)) }]
+            alphabet = tuple(set(keys))
+            self.keymap = [{key: i for i, key in enumerate(alphabet)}]
             for state in states:
-                state.distribution.bake( tuple(set(keys)) )
+                state.distribution.bake(alphabet)
 
         if self.d > 1:
             keys = [[] for i in range(self.d)]
@@ -1907,6 +1910,9 @@ cdef class HiddenMarkovModel( GraphModel ):
         free(f)
 
         return expected_transitions_ndarray, emission_weights_ndarray
+
+    def read_decoder(self):
+        return ReadDecoder(self)
 
     cpdef tuple viterbi( self, sequence ):
         """Run the Viteri algorithm on the sequence.
@@ -3223,12 +3229,17 @@ cdef class HiddenMarkovModel( GraphModel ):
                 model.add_transition( model.start, states[i], prob )
 
         # Connect all states to each other if they have a non-zero probability
-        for i in xrange( n ):
-            for j, prob in enumerate( transition_probabilities[i] ):
-                if prob != 0.:
-                    model.add_transition( states[i], states[j], prob )
+        for i in xrange(n):
+            row = transition_probabilities[i]
+            # flatnonzero visits the same columns in ascending order. Do not
+            # regroup or renormalize edges: their order breaks Viterbi ties.
+            columns = sorted(row) if isinstance(row, dict) else numpy.flatnonzero(row)
+            for col in columns:
+                model.add_transition(states[i], states[col], row[col])
 
         if ends is not None:
+            # Preserve 1.5.0's final column index in the end-edge loop.
+            j = n - 1 if isinstance(transition_probabilities[n-1], dict) else len(transition_probabilities[n-1]) - 1
             # Connect states to the end of the model if a non-zero probability
             for i, prob in enumerate( ends ):
                 if prob != 0:
@@ -3236,3 +3247,6 @@ cdef class HiddenMarkovModel( GraphModel ):
 
         model.bake( verbose=verbose, merge=merge )
         return model
+
+
+include "read_decoder.pxi"

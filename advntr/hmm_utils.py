@@ -151,6 +151,44 @@ def get_repeat_segments_from_visited_states_and_region(visited_states, region):
     return repeat_segments
 
 
+def summarize_illumina_path(vpath, roles):
+    """Collect the same repeat boundaries and flank counts in one traversal.
+
+    Classification depends only on the state name. Keep the table local to
+    this VNTR, since the path itself always belongs to one individual read.
+    """
+    names = [state.name for _, state in vpath[1:-1]]
+    starts, ends = [], []
+    bp = left = right = repeated = 0
+    for name in names:
+        role = roles.get(name)
+        if role is None:
+            emitting = is_emitting_state(name)
+            role = (emitting, emitting and name.endswith('suffix'),
+                    emitting and name.endswith('prefix'), emitting and not name.endswith('fix'),
+                    name.startswith('unit_start'), name.startswith('unit_end'))
+            roles[name] = role
+        emit, suffix, prefix, repeat, begin, end = role
+        if emit:
+            bp += 1
+            left += suffix
+            right += prefix
+            repeated += repeat
+        if begin:
+            starts.append(bp)
+        if end:
+            ends.append(bp)
+
+    # Same minimum as get_number_of_repeats_in_vpath. Filtering starts only
+    # after the final emitted length is known preserves partial end units.
+    starts = [pos for pos in starts if bp-pos >= 3]
+    ends = [pos for pos in ends if pos >= 3]
+    count = max(len(starts), len(ends))
+    if starts and ends and ends[0] < starts[0] and starts[-1] > ends[-1]:
+        count += 1
+    return names, count, repeated, left, right
+
+
 def get_number_of_repeats_in_vpath(vpath):
     starts = 0
     ends = 0
@@ -261,7 +299,7 @@ def get_right_flanking_region_size_in_vpath(vpath):
 
 
 @time_usage
-def get_prefix_matcher_hmm(pattern):
+def get_prefix_matcher_hmm(pattern, bake=True):
     model = Model(name="Prefix Matcher HMM Model")
     insert_distribution = DiscreteDistribution({'A': 0.25, 'C': 0.25, 'G': 0.25, 'T': 0.25})
     insert_states = []
@@ -322,13 +360,14 @@ def get_prefix_matcher_hmm(pattern):
             model.add_transition(delete_states[i], delete_states[i+1], delete_error)
             model.add_transition(delete_states[i], match_states[i+1], 1 - insert_error - delete_error)
 
-    model.bake(merge=None)
+    if bake:
+        model.bake(merge=None)
 
     return model
 
 
 @time_usage
-def get_suffix_matcher_hmm(pattern):
+def get_suffix_matcher_hmm(pattern, bake=True):
     model = Model(name="Suffix Matcher HMM Model")
     insert_distribution = DiscreteDistribution({'A': 0.25, 'C': 0.25, 'G': 0.25, 'T': 0.25})
     insert_states = []
@@ -389,7 +428,8 @@ def get_suffix_matcher_hmm(pattern):
             model.add_transition(delete_states[i], delete_states[i+1], delete_error)
             model.add_transition(delete_states[i], match_states[i+1], 1 - insert_error - delete_error)
 
-    model.bake(merge=None)
+    if bake:
+        model.bake(merge=None)
 
     return model
 
@@ -477,35 +517,28 @@ def get_variable_number_of_repeats_matcher_hmm(patterns, copies=1, vpaths=None):
 
     start_repeats_matches = State(None, name='start_repeating_pattern_match')
     end_repeats_matches = State(None, name='end_repeating_pattern_match')
-    mat = model.dense_transition_matrix()
+    mat = model.transition_rows()
     states = model.states
     states.append(start_repeats_matches)
     states.append(end_repeats_matches)
     states_count = len(mat)
     start_repeats_ind = states_count
     end_repeats_ind = states_count + 1
-    mat = np.c_[mat, np.zeros(states_count), np.zeros(states_count)]
-    mat = np.r_[mat, [np.zeros(states_count + 2)]]
-    mat = np.r_[mat, [np.zeros(states_count + 2)]]
+    mat.extend(({}, {}))
 
     unit_ends = []
     for i, state in enumerate(model.states):
         if state.name.startswith('unit_end'):
             unit_ends.append(i)
 
-    first_unit_start = None
-    for i in range(len(mat[model.start_index])):
-        if mat[model.start_index][i] != 0:
-            first_unit_start = i
-    mat[model.start_index][first_unit_start] = 0.0
+    # The dense scan used the last nonzero column, not insertion order.
+    first_unit_start = max(mat[model.start_index])
+    del mat[model.start_index][first_unit_start]
     mat[model.start_index][start_repeats_ind] = 1
     mat[start_repeats_ind][first_unit_start] = 1
 
     for unit_end in unit_ends:
-        next_state = None
-        for j in range(len(mat[unit_end])):
-            if mat[unit_end][j] != 0:
-                next_state = j
+        next_state = max(mat[unit_end])
         mat[unit_end][next_state] = 0.5
         mat[unit_end][end_repeats_ind] = 0.5
 
@@ -518,21 +551,22 @@ def get_variable_number_of_repeats_matcher_hmm(patterns, copies=1, vpaths=None):
     state_names = [state.name for state in states]
     distributions = [state.distribution for state in states]
     name = 'Repeat Matcher HMM Model'
-    new_model = Model.from_matrix(mat, distributions, starts, ends, name=name, state_names=state_names, merge=None)
-    new_model.bake(merge=None)
-    return new_model
+    # from_matrix already calls bake with the requested merge mode.
+    return Model.from_matrix(mat, distributions, starts, ends, name=name, state_names=state_names, merge=None)
 
 
 @time_usage
 def get_read_matcher_model(left_flanking_region, right_flanking_region, patterns, copies=1, vpaths=None):
-    model = get_suffix_matcher_hmm(left_flanking_region)
+    # Concatenation uses the graphs only. The first numeric lookup is after
+    # the combined model is baked with merge=None.
+    model = get_suffix_matcher_hmm(left_flanking_region, bake=False)
     repeats_matcher = get_variable_number_of_repeats_matcher_hmm(patterns, copies, vpaths)
-    right_flanking_matcher = get_prefix_matcher_hmm(right_flanking_region)
+    right_flanking_matcher = get_prefix_matcher_hmm(right_flanking_region, bake=False)
     model.concatenate(repeats_matcher)
     model.concatenate(right_flanking_matcher)
     model.bake(merge=None)
 
-    mat = model.dense_transition_matrix()
+    mat = model.transition_rows()
 
     first_repeat_matches = []
     repeat_match_states = []
@@ -552,9 +586,8 @@ def get_read_matcher_model(left_flanking_region, right_flanking_region, patterns
     for match_state in repeat_match_states:
         to_end = 0.7 / len(repeat_match_states)
         total = 1 + to_end
-        for next_state in range(len(mat[match_state])):
-            if mat[match_state][next_state] != 0:
-                mat[match_state][next_state] /= total
+        for next_state in sorted(mat[match_state]):
+            mat[match_state][next_state] /= total
         mat[match_state][model.end_index] = to_end / total
 
     starts = np.zeros(len(model.states))
@@ -564,9 +597,7 @@ def get_read_matcher_model(left_flanking_region, right_flanking_region, patterns
     state_names = [state.name for state in model.states]
     distributions = [state.distribution for state in model.states]
     name = 'Read Matcher'
-    new_model = Model.from_matrix(mat, distributions, starts, ends, name=name, state_names=state_names, merge=None)
-    new_model.bake(merge=None)
-    return new_model
+    return Model.from_matrix(mat, distributions, starts, ends, name=name, state_names=state_names, merge=None)
 
 
 def build_reference_repeat_finder_hmm(patterns, copies=1):

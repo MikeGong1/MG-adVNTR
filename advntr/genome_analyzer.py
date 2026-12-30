@@ -1,12 +1,22 @@
+from collections import namedtuple
+from contextlib import closing
 import logging
 import os
+import pysam
+import subprocess
 
 from Bio.SeqRecord import SeqRecord
 
 from advntr.profiler import time_usage
+from advntr import settings
 from advntr.sam_utils import extract_unmapped_reads_to_fasta_file
 from advntr.vntr_finder import VNTRFinder
 from advntr.vntr_finder import GenotypeResult
+
+
+# The Illumina reader uses only these fields of a filtered read. Keep the
+# public parser's SeqRecord default for other callers and long reads.
+_IlluminaRead = namedtuple("_IlluminaRead", "seq id")
 
 
 class GenomeAnalyzer:
@@ -170,7 +180,7 @@ class GenomeAnalyzer:
             print('None')
 
     @time_usage
-    def get_filtered_read_ids(self, read_file, illumina=True):
+    def get_filtered_read_ids(self, read_file, illumina=True, record_type=SeqRecord):
         vntr_read_ids = {}
         reads = []
 
@@ -182,28 +192,29 @@ class GenomeAnalyzer:
                 vntr_read_ids[vid] = []
 
         filtering_result = self.working_dir + 'filtering_out_%s.txt' % os.path.basename(read_file)
-        os.system('adVNTR-Filtering %s < %s > %s' % (read_file, keywords_filename, filtering_result))
+        # A failed selector must not be interpreted as zero unmapped evidence.
+        with open(keywords_filename, 'rb') as source, open(filtering_result, 'wb') as output:
+            subprocess.run(['adVNTR-Filtering', read_file], stdin=source, stdout=output, check=True)
         with open(filtering_result) as infile:
-            lines = infile.readlines()
-            for line in lines:
+            for line in infile:
                 line = line.split()
                 if line[0].isdigit() and line[1].isdigit():
                     logging.info('filtering selected %s reads for %s' % (line[1], line[0]))
                     vntr_read_ids[int(line[0])] = set(line[2:])
                 else:
-                    read = SeqRecord(line[1], line[0])
+                    read = record_type(line[1], line[0])
                     reads.append(read)
 
         return reads, vntr_read_ids
 
     @time_usage
-    def get_vntr_filtered_reads_map(self, read_file, illumina=True):
+    def get_vntr_filtered_reads_map(self, read_file, illumina=True, record_type=SeqRecord):
         """
         :param read_file: Fasta file containing unmapped reads of sample
         :param illumina: If this parameter is set, it shows that sample contains short reads
         :return: All filtered reads, and a map from VNTR id to read id
         """
-        reads, vntr_read_ids = self.get_filtered_read_ids(read_file, illumina)
+        reads, vntr_read_ids = self.get_filtered_read_ids(read_file, illumina, record_type)
 
         return reads, vntr_read_ids
 
@@ -264,16 +275,48 @@ class GenomeAnalyzer:
 
     def find_repeat_counts_from_alignment_file(self, alignment_file, average_coverage, update=False):
         unmapped_reads_file = extract_unmapped_reads_to_fasta_file(alignment_file, self.working_dir, self.ref_filename)
-        filtered_reads, vntr_reads_ids = self.get_vntr_filtered_reads_map(unmapped_reads_file)
+        filtered_reads, vntr_reads_ids = self.get_vntr_filtered_reads_map(unmapped_reads_file, record_type=_IlluminaRead)
         if self.outfmt == 'bed':
             self.print_bed_header()
         if self.outfmt == 'vcf':
             self.print_vcf_header()
+        # Preserve duplicate identifiers and the filtering program's record order.
+        reads_by_id = {}
+        for order, read in enumerate(filtered_reads):
+            reads_by_id.setdefault(read.id, []).append((order, read))
+        read_mode = VNTRFinder.get_alignment_file_read_mode(alignment_file)
+        with pysam.AlignmentFile(alignment_file, read_mode, reference_filename=self.ref_filename) as samfile:
+            if not update and samfile.is_cram:
+                # The fixed Illumina caller consumes QNAME, FLAG, RNAME, POS,
+                # MAPQ, CIGAR, SEQ and QUAL (0x63f). Unmapped extraction has
+                # its own reader. The alignment record never leaves this path.
+                samfile.add_hts_options([b"required_fields=1599"])
+            context = VNTRFinder.illumina_context(samfile)
+            path = os.environ.get("ADVNTR_CPU_CATALOG")
+            if path:
+                from advntr.decoder_catalog import DecoderCatalog
+                if update or settings.USE_TRAINED_HMMS:
+                    raise ValueError("A prepared catalog requires the fixed Illumina read matcher")
+                with closing(DecoderCatalog(path, settings.TRAINED_MODELS_DB, context[2])) as catalog:
+                    self._call_illumina(alignment_file, reads_by_id, vntr_reads_ids, context, average_coverage,
+                                        update, catalog)
+            else:
+                self._call_illumina(alignment_file, reads_by_id, vntr_reads_ids, context, average_coverage, update)
+
+        if os.environ.get("ADVNTR_CPU_REPORT"):
+            import sys
+            from pomegranate.hmm import decoder_counts
+            print("adVNTR CPU kernels:", *decoder_counts(), file=sys.stderr)
+
+    def _call_illumina(self, alignment_file, reads_by_id, vntr_reads_ids, context, average_coverage,
+                       update, catalog=None):
         for vid in self.target_vntr_ids:
-            unmapped_reads = [read for read in filtered_reads if read.id in vntr_reads_ids[vid]]
+            ordered = sorted(item for rid in vntr_reads_ids[vid] for item in reads_by_id.get(rid, ()))
+            unmapped_reads = [read for _, read in ordered]
+            decoder = catalog[vid] if catalog is not None else None
             try:
-                genotype_result = self.vntr_finder[vid].find_repeat_count_from_alignment_file(alignment_file, unmapped_reads,
-                                                                                      average_coverage, update)
+                genotype_result = self.vntr_finder[vid].find_repeat_count_from_alignment_file(
+                    alignment_file, unmapped_reads, average_coverage, update, context=context, decoder=decoder)
                 self.print_genotype(vid, genotype_result)
             except UnboundLocalError as unbound_local_error:
                 error_message = "UnboundLocalError when finding repeat count from alignment file (illumina) for vntr id {}: {}. Skipping genotyping for this VNTR.".format(vid, unbound_local_error)

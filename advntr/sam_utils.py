@@ -1,8 +1,23 @@
 import pysam
 import os
+import subprocess
 
 from advntr.profiler import time_usage
 from advntr import settings
+
+
+def extract_unmapped_cram(alignment_file, ref_filename, output):
+    extractor = os.environ.get("ADVNTR_CPU_EXTRACT")
+    if extractor:
+        with open(output, "wb") as out:
+            subprocess.run([extractor, alignment_file, ref_filename], stdout=out, check=True)
+        return
+    # Apply the same FLAG predicate in bam2fq itself. Only the input stage
+    # changes: FASTQ conversion keeps the original name suffixes and order.
+    pipeline = r"""samtools bam2fq --reference "$1" -f 4 "$2" | paste - - - - | sed 's/^@/>/g' | cut -f1-2 | tr '\t' '\n'"""
+    with open(output, "wb") as out:
+        subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", pipeline, "_",
+                        ref_filename, alignment_file], stdout=out, check=True)
 
 
 @time_usage
@@ -15,7 +30,8 @@ def extract_unmapped_reads_to_fasta_file(alignment_file, working_directory='./',
     if not use_existing_computed_files or not os.path.exists(unmapped_read_file):
         if not use_existing_computed_files or not os.path.exists(unmapped_bam_file):
             if ref_filename is not None and alignment_file.endswith('cram'):
-                os.system('samtools view -T %s -b -f 4 %s > %s' % (ref_filename, alignment_file, unmapped_bam_file))
+                extract_unmapped_cram(alignment_file, ref_filename, unmapped_read_file)
+                return unmapped_read_file
             else:
                 os.system('samtools view -b -f4 %s > %s' % (alignment_file, unmapped_bam_file))
         os.system('samtools bam2fq %s | %s > %s' % (unmapped_bam_file, fastq_to_fasta_command, unmapped_read_file))

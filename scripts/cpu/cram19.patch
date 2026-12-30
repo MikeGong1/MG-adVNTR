@@ -1,0 +1,84 @@
+--- a/cram_io.c
++++ b/cram_io.c
+@@ -45,6 +45,9 @@
+  */
+
+ #include <config.h>
++#if defined(__SSE2__)
++#include <emmintrin.h>
++#endif
+
+ #include <stdio.h>
+ #include <errno.h>
+@@ -945,7 +948,31 @@
+         return 0;
+
+     case GZIP:
++#ifdef HAVE_LIBDEFLATE
++        {
++            /* The CRAM block declares the output size. Keep the separate
++             * streaming decoder for CRAI, which has no such length. */
++            struct libdeflate_decompressor *decoder = libdeflate_alloc_decompressor();
++            if (!decoder) return -1;
++            uncomp = malloc(b->uncomp_size);
++            if (uncomp) {
++                /* inflateInit2(15 + 32) accepted both gzip and zlib framing. */
++                enum libdeflate_result ret = b->comp_size >= 2 &&
++                    b->data[0] == 0x1f && b->data[1] == 0x8b
++                    ? libdeflate_gzip_decompress(decoder, b->data, b->comp_size,
++                                                 uncomp, b->uncomp_size, &uncomp_size)
++                    : libdeflate_zlib_decompress(decoder, b->data, b->comp_size,
++                                                 uncomp, b->uncomp_size, &uncomp_size);
++                if (ret != LIBDEFLATE_SUCCESS) {
++                    free(uncomp);
++                    uncomp = NULL;
++                }
++            }
++            libdeflate_free_decompressor(decoder);
++        }
++#else
+         uncomp = zlib_mem_inflate((char *)b->data, b->comp_size, &uncomp_size);
++#endif
+         if (!uncomp)
+             return -1;
+         if ((int)uncomp_size != b->uncomp_size) {
+@@ -2344,11 +2371,37 @@
+
+     /* Strip white-space if required. */
+     if (len != end-start+1) {
+-        int i, j;
++        off_t i, j;
+         char *cp = seq;
+         char *cp_to;
+
+-        for (i = j = 0; i < len; i++) {
++        /* Skip whitespace in chunks, retaining the 1.9 ASCII acceptance
++         * test for every byte, including punctuation and short final lines.
++         * The destination never advances beyond the unconsumed input. */
++        i = j = 0;
++#if defined(__SSE2__)
++        while (i + 16 <= len) {
++            __m128i x = _mm_loadu_si128((const __m128i *)(cp+i));
++            __m128i used = _mm_and_si128(_mm_cmpgt_epi8(x, _mm_set1_epi8(32)),
++                                          _mm_cmpgt_epi8(_mm_set1_epi8(127), x));
++            __m128i lower = _mm_and_si128(_mm_cmpgt_epi8(x, _mm_set1_epi8('a'-1)),
++                                          _mm_cmpgt_epi8(_mm_set1_epi8('z'+1), x));
++            unsigned skipped = 65535u ^ (unsigned)_mm_movemask_epi8(used);
++            x = _mm_sub_epi8(x, _mm_and_si128(lower, _mm_set1_epi8(32)));
++            if (!skipped) {
++                _mm_storeu_si128((__m128i *)(cp+j), x);
++                i += 16;
++                j += 16;
++            } else {
++                int take = __builtin_ctz(skipped);
++                /* Store just this prefix, leaving unread bytes intact. */
++                memcpy(cp + j, &x, take);
++                i += take + 1;
++                j += take;
++            }
++        }
++#endif
++        for (; i < len; i++) {
+             if (cp[i] >= '!' && cp[i] <= '~')
+                 cp[j++] = toupper_c(cp[i]);
+         }

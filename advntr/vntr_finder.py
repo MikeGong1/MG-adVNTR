@@ -1,11 +1,11 @@
-from collections import Counter
+from collections import Counter, OrderedDict
+from itertools import islice
 import logging
 import numpy
 import os
 from multiprocessing import Process, Manager, Value, Semaphore
 from random import random
 
-from keras.models import Sequential, load_model
 import pysam
 from enum import Enum
 
@@ -14,7 +14,6 @@ from Bio.Seq import Seq
 from Bio import SeqIO
 
 from advntr.coverage_bias import CoverageBiasDetector, CoverageCorrector
-from advntr.deep_recruitment import get_embedding_of_string, input_dim
 from advntr.hmm_utils import *
 from advntr.pacbio_haplotyper import PacBioHaplotyper
 from advntr.profiler import time_usage
@@ -191,6 +190,7 @@ class VNTRFinder:
 
     def process_unmapped_read_with_dnn(self, read_segment, hmm, recruitment_score, vntr_bp_in_unmapped_reads,
                                        selected_reads, compute_reverse, dnn_model):
+        from advntr.deep_recruitment import get_embedding_of_string
         logging.info('process unmapped read with DNN')
         if read_segment.count('N') <= 0:
             sequence = read_segment.upper()
@@ -244,14 +244,50 @@ class VNTRFinder:
                     sequence = reverse_sequence
                     logp = rev_logp
                     vpath = rev_vpath
-            repeat_bps = get_number_of_repeat_bp_matches_in_vpath(vpath)
-            if self.recruit_read(logp, vpath, recruitment_score, sequence):
-                if repeat_bps > self.min_repeat_bp_to_count_repeats:
-                    vntr_bp_in_unmapped_reads.value += repeat_bps
-                if repeat_bps > self.min_repeat_bp_to_add_read:
-                    selected_reads.append(SelectedRead(sequence, logp, vpath))
+            self._select_unmapped(sequence, logp, vpath, recruitment_score,
+                                  vntr_bp_in_unmapped_reads, selected_reads)
         if sema is not None:
             sema.release()
+
+    def _select_unmapped(self, sequence, logp, vpath, recruitment_score, vntr_bp, selected_reads):
+        repeat_bps = get_number_of_repeat_bp_matches_in_vpath(vpath)
+        if self.recruit_read(logp, vpath, recruitment_score, sequence):
+            if repeat_bps > self.min_repeat_bp_to_count_repeats:
+                vntr_bp.value += repeat_bps
+            if repeat_bps > self.min_repeat_bp_to_add_read:
+                selected_reads.append(SelectedRead(sequence, logp, vpath))
+
+    @staticmethod
+    def _decode_distinct(hmm, sequences):
+        # A fixed decoder depends only on the complete oriented sequence.
+        # Return every record in order and discard each path at its last use.
+        remaining = Counter(sequences)
+        pending = iter(OrderedDict.fromkeys(sequences))
+        ready = {}
+        for sequence in sequences:
+            if sequence not in ready:
+                batch = list(islice(pending, hmm.lanes))
+                ready.update(zip(batch, hmm.viterbi_many(batch)))
+            score, path = ready[sequence]
+            remaining[sequence] -= 1
+            if not remaining[sequence]:
+                del ready[sequence]
+            elif path is not None:
+                path = path[:]
+            yield score, path
+
+    @staticmethod
+    def _decode_unmapped(hmm, segments, read_length):
+        seqs = (str(r.seq).upper() for r in segments
+                if len(r.seq) >= read_length and not str(r.seq).count('N'))
+        strands = [s for q in seqs for s in (q, str(Seq(q).reverse_complement()))]
+        calls = VNTRFinder._decode_distinct(hmm, strands)
+        for i in range(0, len(strands), 2):
+            forward, reverse = next(calls), next(calls)
+            if forward[0] < reverse[0]:
+                yield strands[i+1], reverse[0], reverse[1]
+            else:
+                yield strands[i], forward[0], forward[1]
 
     def identify_frameshift(self, location_coverage, observed_indel_transitions, expected_indels, error_rate=0.01):
         if observed_indel_transitions >= location_coverage:
@@ -308,15 +344,16 @@ class VNTRFinder:
             return frameshift_candidate[0]
         return None
 
-    def read_flanks_repeats_with_confidence(self, vpath, read_sequence):
+    def read_flanks_repeats_with_confidence(self, vpath, read_sequence, sizes=None):
         right_flank = self.reference_vntr.right_flanking_region
         left_flank = self.reference_vntr.left_flanking_region
         if get_flanking_regions_matching_rate(vpath, read_sequence, left_flank, right_flank) < 0.95:
             return False
-        if get_left_flanking_region_size_in_vpath(vpath) > self.minimum_left_flanking_size:
-            if get_right_flanking_region_size_in_vpath(vpath) > self.minimum_right_flanking_size:
-                return True
-        return False
+        left = sizes[0] if sizes is not None else get_left_flanking_region_size_in_vpath(vpath)
+        if left <= self.minimum_left_flanking_size:
+            return False
+        right = sizes[1] if sizes is not None else get_right_flanking_region_size_in_vpath(vpath)
+        return right > self.minimum_right_flanking_size
 
     def check_if_flanking_regions_align_to_str(self, read_str, read_id, length_distribution, spanning_reads):
         flanking_region_size = 100
@@ -671,33 +708,42 @@ class VNTRFinder:
         logging.info('final fitness: %s' % fitness)
         return updated_selected_reads
 
+    @staticmethod
+    def illumina_context(samfile):
+        # These values depend on the alignment file, not on the VNTR.
+        reference = get_reference_genome_of_alignment_file(samfile)
+        lengths = sorted(len(read.seq) for read in samfile.head(5))
+        return samfile, reference, lengths[len(lengths) // 2]
+
     @time_usage
-    def select_illumina_reads(self, alignment_file, unmapped_filtered_reads, update=False, hmm=None):
+    def select_illumina_reads(self, alignment_file, unmapped_filtered_reads, update=False, hmm=None, context=None, decoder=None):
         """ Recruit reads from mapped and unmapped reads """
         selected_reads = []
 
         vntr_bp_in_mapped_reads = 0
         vntr_start = self.reference_vntr.start_point
         vntr_end = self.reference_vntr.start_point + self.reference_vntr.get_length()
-        read_mode = self.get_alignment_file_read_mode(alignment_file)
-        samfile = pysam.AlignmentFile(alignment_file, read_mode, reference_filename=self.reference_filename)
-        reference = get_reference_genome_of_alignment_file(samfile)
+        if context is None:
+            read_mode = self.get_alignment_file_read_mode(alignment_file)
+            context = self.illumina_context(pysam.AlignmentFile(
+                alignment_file, read_mode, reference_filename=self.reference_filename))
+        samfile, reference, read_length = context
         chromosome = self.reference_vntr.chromosome if reference == 'HG19' else self.reference_vntr.chromosome[3:]
 
-        # Setup parameters (read_length, recruitment_score)
-        read_length = 150
-        mapped_read_lengths = []
-        for read in samfile.head(5):
-            mapped_read_lengths.append(len(read.seq))
-        read_length = sorted(mapped_read_lengths)[len(mapped_read_lengths)//2]
         min_read_length = int(read_length * 0.9)
         if settings.MIN_READ_LENGTH is not None:
             min_read_length = settings.MIN_READ_LENGTH
 
         recruitment_score = self.get_min_score_to_select_a_read(read_length)
 
-        hmm = self.get_vntr_matcher_hmm(read_length=read_length)
+        if decoder is not None:
+            hmm = decoder
+        else:
+            hmm = self.get_vntr_matcher_hmm(read_length=read_length)
+            if not update:
+                hmm = hmm.read_decoder()
 
+        mapped = []
         for read in samfile.fetch(chromosome, vntr_start, vntr_end):
             if read.is_unmapped or read.is_duplicate:
                 logging.debug('Rejecting duplicated read')
@@ -707,38 +753,45 @@ class VNTRFinder:
                 continue
             read_end = read.reference_end if read.reference_end else read.reference_start + len(read.seq)
             if vntr_start - read_length < read.reference_start < vntr_end or vntr_start < read_end < vntr_end:
+                overlap = min(read_end, vntr_end) - max(read.reference_start, vntr_start)
                 if read.seq.count('N') <= 0:
-                    sequence = str(read.seq).upper()
-                    logp, vpath = hmm.viterbi(sequence)
-                    if is_low_quality_read(read) or not self.recruit_read(logp, vpath, recruitment_score, sequence):
-                        logging.debug('Rejected Aligned Read: %s' % sequence)
-                        continue
-                    selected_reads.append(SelectedRead(sequence=sequence,
-                                                       logp=logp,
-                                                       vpath=vpath,
-                                                       mapq=read.mapq,
-                                                       reference_start=read.reference_start,
-                                                       query_name=read.query_name))
-                end = min(read_end, vntr_end)
-                start = max(read.reference_start, vntr_start)
-                vntr_bp_in_mapped_reads += end - start
+                    mapped.append((read, str(read.seq).upper(), overlap))
+                else:
+                    vntr_bp_in_mapped_reads += overlap
+        sequences = [q for _, q, _ in mapped]
+        calls = map(hmm.viterbi, sequences) if update else self._decode_distinct(hmm, sequences)
+        for (read, sequence, overlap), (logp, vpath) in zip(mapped, calls):
+            if is_low_quality_read(read) or not self.recruit_read(logp, vpath, recruitment_score, sequence):
+                logging.debug('Rejected Aligned Read: %s' % sequence)
+                continue
+            selected_reads.append(SelectedRead(sequence=sequence, logp=logp, vpath=vpath,
+                                               mapq=read.mapq, reference_start=read.reference_start,
+                                               query_name=read.query_name))
+            vntr_bp_in_mapped_reads += overlap
         logging.debug('vntr base pairs in mapped reads: %s' % vntr_bp_in_mapped_reads)
 
         dnn_model = None
         vntr_bp_in_unmapped_reads = Value('d', 0.0)
         model_file = settings.DNN_MODELS_DIR + '/%s.hd5' % self.reference_vntr.id
 
-        for read_segment in unmapped_filtered_reads:
-            if os.path.exists(model_file):
-                dnn_model = load_model(model_file)
-            if len(read_segment.seq) < read_length:
-                continue
-            if dnn_model is None:
-                self.process_unmapped_read(None, str(read_segment.seq), hmm, recruitment_score,
-                                           vntr_bp_in_unmapped_reads, selected_reads)
-            else:
-                self.process_unmapped_read_with_dnn(str(read_segment.seq), hmm, recruitment_score,
-                                                    vntr_bp_in_unmapped_reads, selected_reads, True, dnn_model)
+        if not update and not os.path.exists(model_file):
+            for sequence, logp, vpath in self._decode_unmapped(hmm, unmapped_filtered_reads, read_length):
+                self._select_unmapped(sequence, logp, vpath, recruitment_score,
+                                      vntr_bp_in_unmapped_reads, selected_reads)
+        else:
+            for read_segment in unmapped_filtered_reads:
+                if os.path.exists(model_file):
+                    # Do not initialize Keras and Theano for HMM-only loci.
+                    from keras.models import load_model
+                    dnn_model = load_model(model_file)
+                if len(read_segment.seq) < read_length:
+                    continue
+                if dnn_model is None:
+                    self.process_unmapped_read(None, str(read_segment.seq), hmm, recruitment_score,
+                                               vntr_bp_in_unmapped_reads, selected_reads)
+                else:
+                    self.process_unmapped_read_with_dnn(str(read_segment.seq), hmm, recruitment_score,
+                                                        vntr_bp_in_unmapped_reads, selected_reads, True, dnn_model)
 
         logging.debug('vntr base pairs in unmapped reads: %s' % vntr_bp_in_unmapped_reads.value)
 
@@ -761,22 +814,23 @@ class VNTRFinder:
 
     @time_usage
     def find_repeat_count_from_alignment_file(self, alignment_file, unmapped_filtered_reads, average_coverage=None,
-                                              update=False):
+                                              update=False, context=None, decoder=None):
         logging.debug('finding repeat count from alignment file for %s' % self.reference_vntr.id)
 
-        selected_reads = self.select_illumina_reads(alignment_file, unmapped_filtered_reads, update)
+        selected_reads = self.select_illumina_reads(alignment_file, unmapped_filtered_reads, update,
+                                                    context=context, decoder=decoder)
 
         covered_repeats = []
         flanking_repeats = []
         total_counted_vntr_bp = 0
+        roles = {}
         for selected_read in selected_reads:
-            repeats = get_number_of_repeats_in_vpath(selected_read.vpath)
-            total_counted_vntr_bp += get_number_of_repeat_bp_matches_in_vpath(selected_read.vpath)
+            visited_states, repeats, repeated, left, right = summarize_illumina_path(selected_read.vpath, roles)
+            total_counted_vntr_bp += repeated
             logging.debug('logp of read: %s' % str(selected_read.logp))
-            logging.debug('left flankign size: %s' % get_left_flanking_region_size_in_vpath(selected_read.vpath))
-            logging.debug('right flanking size: %s' % get_right_flanking_region_size_in_vpath(selected_read.vpath))
+            logging.debug('left flankign size: %s' % left)
+            logging.debug('right flanking size: %s' % right)
             logging.debug(selected_read.sequence)
-            visited_states = [state.name for idx, state in selected_read.vpath[1:-1]]
             if selected_read.is_mapped:
                 read_source = ReadSource.MAPPED
             else:
@@ -784,7 +838,7 @@ class VNTRFinder:
             logged_read = LoggedRead(sequence=selected_read.sequence,
                                      read_id=selected_read.query_name,
                                      source=read_source)
-            if self.read_flanks_repeats_with_confidence(selected_read.vpath, selected_read.sequence):
+            if self.read_flanks_repeats_with_confidence(selected_read.vpath, selected_read.sequence, (left, right)):
                 logging.debug('spanning read %s sourced from %s visited states :%s' % (
                         logged_read.read_id, logged_read.source.name, visited_states))
                 logging.debug('repeats: %s' % repeats)
@@ -798,7 +852,7 @@ class VNTRFinder:
         logging.info('covered repeats: %s' % covered_repeats)
         logging.info('flanking repeats: %s' % flanking_repeats)
         min_valid_flanked = max(covered_repeats) if len(covered_repeats) > 0 else 0
-        max_flanking_repeat = [r for r in flanking_repeats if r == max(flanking_repeats) and r >= min_valid_flanked]
+        max_flanking_repeat = [r for r in flanking_repeats if r == flanking_repeats[-1] and r >= min_valid_flanked]
         if len(max_flanking_repeat) < 5:
             max_flanking_repeat = []
 
