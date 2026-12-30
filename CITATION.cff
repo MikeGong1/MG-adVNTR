@@ -1,5 +1,8 @@
 cff-version: 1.2.0
-message: "Please cite this software and the original papers listed in the README."
+message: |
+  Please cite this software revision and the original research.
+  Bakhtiari et al. Targeted genotyping of variable number tandem repeats with adVNTR. Genome Research, 2018.
+  https://doi.org/10.1101/gr.235119.118
 type: software
 title: "MGadVNTR"
 authors:

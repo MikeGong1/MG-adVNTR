@@ -1,3 +1,7 @@
+Scope for MGadVNTR
+
+This license applies only to original, separately licensable MG contributions. It does not replace any upstream or third-party terms or revoke rights already granted.
+
 MIT + NO CLAUDE License (MITNC-1.0)
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
