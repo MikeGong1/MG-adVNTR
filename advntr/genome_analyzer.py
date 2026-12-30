@@ -1,5 +1,5 @@
 from collections import namedtuple
-from contextlib import closing
+from contextlib import closing, contextmanager
 import logging
 import os
 import pysam
@@ -179,23 +179,39 @@ class GenomeAnalyzer:
         else:
             print('None')
 
-    @time_usage
-    def get_filtered_read_ids(self, read_file, illumina=True, record_type=SeqRecord):
-        vntr_read_ids = {}
-        reads = []
+    @contextmanager
+    def _filter_output(self, read_file, illumina, stream):
+        def write_keywords(out):
+            for vid in self.target_vntr_ids:
+                keywords = self.vntr_finder[vid].get_keywords_for_filtering(illumina, keyword_size=15)
+                out.write('%s %s\n' % (vid, ' '.join(keywords)))
+
+        if stream:
+            # The matcher consumes all keywords before emitting any output.
+            # Drain stdout before waiting, and fail before any VCF header is written.
+            with subprocess.Popen([stream, read_file, self.ref_filename], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, universal_newlines=True) as child:
+                with child.stdin:
+                    write_keywords(child.stdin)
+                yield child.stdout
+                if child.wait():
+                    raise subprocess.CalledProcessError(child.returncode, child.args)
+            return
 
         keywords_filename = self.working_dir + '/keywords_%s.txt' % os.path.basename(read_file)
         with open(keywords_filename, 'w') as keywords_file:
-            for vid in self.target_vntr_ids:
-                keywords = self.vntr_finder[vid].get_keywords_for_filtering(illumina, keyword_size=15)
-                keywords_file.write('%s %s\n' % (vid, ' '.join(keywords)))
-                vntr_read_ids[vid] = []
-
+            write_keywords(keywords_file)
         filtering_result = self.working_dir + 'filtering_out_%s.txt' % os.path.basename(read_file)
-        # A failed selector must not be interpreted as zero unmapped evidence.
         with open(keywords_filename, 'rb') as source, open(filtering_result, 'wb') as output:
             subprocess.run(['adVNTR-Filtering', read_file], stdin=source, stdout=output, check=True)
         with open(filtering_result) as infile:
+            yield infile
+
+    @time_usage
+    def get_filtered_read_ids(self, read_file, illumina=True, record_type=SeqRecord, stream=None):
+        vntr_read_ids = {vid: [] for vid in self.target_vntr_ids}
+        reads = []
+        with self._filter_output(read_file, illumina, stream) as infile:
             for line in infile:
                 line = line.split()
                 if line[0].isdigit() and line[1].isdigit():
@@ -274,8 +290,13 @@ class GenomeAnalyzer:
                 logging.error(error_message)
 
     def find_repeat_counts_from_alignment_file(self, alignment_file, average_coverage, update=False):
-        unmapped_reads_file = extract_unmapped_reads_to_fasta_file(alignment_file, self.working_dir, self.ref_filename)
-        filtered_reads, vntr_reads_ids = self.get_vntr_filtered_reads_map(unmapped_reads_file, record_type=_IlluminaRead)
+        stream = os.environ.get("ADVNTR_CPU_STREAM")
+        if stream and self.ref_filename is not None and alignment_file.endswith("cram"):
+            filtered_reads, vntr_reads_ids = self.get_filtered_read_ids(
+                alignment_file, record_type=_IlluminaRead, stream=stream)
+        else:
+            unmapped_reads_file = extract_unmapped_reads_to_fasta_file(alignment_file, self.working_dir, self.ref_filename)
+            filtered_reads, vntr_reads_ids = self.get_vntr_filtered_reads_map(unmapped_reads_file, record_type=_IlluminaRead)
         if self.outfmt == 'bed':
             self.print_bed_header()
         if self.outfmt == 'vcf':

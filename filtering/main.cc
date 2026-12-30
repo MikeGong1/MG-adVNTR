@@ -1,6 +1,11 @@
 #include <cstdio>
 #include <iostream>
 #include <string>
+#ifdef ADVNTR_STREAM
+#include <functional>
+void scan_unmapped(const char*, const char*,
+                   const std::function<void(const std::string&, int, const std::string&)>&);
+#endif
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
@@ -145,13 +150,17 @@ int usage(int status=0)
 
 int main(int argc,char **argv)
 {
-	if (argc < 2)
-		return usage(1);
-	if (strcmp(argv[1], "--help") == 0)
-		return usage(0);
-	if (argc >= 3 and strcmp(argv[2], "--min_matches") == 0)
-	    min_number_of_keyword_matches = atoi(argv[3]);
+#ifdef ADVNTR_STREAM
+    if (argc != 3) return 2;
+#else
+    if (argc < 2)
+        return usage(1);
+    if (strcmp(argv[1], "--help") == 0)
+        return usage(0);
+    if (argc >= 3 and strcmp(argv[2], "--min_matches") == 0)
+        min_number_of_keyword_matches = atoi(argv[3]);
 
+#endif
     Matcher matcher;
     if (cin.bad() || std::ferror(stdin)) {
         cerr << "Cannot read keyword input" << endl;
@@ -160,6 +169,29 @@ int main(int argc,char **argv)
 
     map<int, map<string, count_t> > vntr_read_list;
     map<string, string> read_sequences;
+    auto accept = [&](const string& original, int part, const string& seq) {
+        // Defer FASTA suffix formatting until the first match for this read.
+        string suffixed;
+        matcher.scan(seq, [&](int vntr_id, int occurrence) {
+            auto& reads = vntr_read_list[vntr_id];
+            // Keep the historical strict comparison and last accepted
+            // sequence for a repeated name. Output ranking is unchanged.
+            if (reads.size() > size_t(max_reads_to_report_for_vntr) * 3) return;
+            if (part && suffixed.empty())
+                suffixed = original + (part == 1 ? "/1" : "/2");
+            const string& name = part ? suffixed : original;
+            reads[name].value = occurrence;
+            read_sequences[name] = seq;
+        });
+    };
+#ifdef ADVNTR_STREAM
+    try {
+        scan_unmapped(argv[1], argv[2], accept);
+    } catch (const std::exception& e) {
+        cerr << e.what() << endl;
+        return 1;
+    }
+#else
     string name, seq;
     ifstream in2(argv[1], ios::in);
     if (!in2) {
@@ -173,14 +205,7 @@ int main(int argc,char **argv)
             return 1;
         }
         name = name.substr(1);
-        matcher.scan(seq, [&](int vntr_id, int occurrence) {
-            auto& reads = vntr_read_list[vntr_id];
-            // Keep the historical strict comparison and last accepted
-            // sequence for a repeated name. Output ranking is unchanged.
-            if (reads.size() > size_t(max_reads_to_report_for_vntr) * 3) return;
-            reads[name].value = occurrence;
-            read_sequences[name] = seq;
-        });
+        accept(name, 0, seq);
     }
     if (in2.bad() || !in2.eof()) {
         cerr << "Cannot read FASTA input" << endl;
@@ -193,7 +218,7 @@ int main(int argc,char **argv)
         return 1;
     }
 
-//    cerr << "Done with Aho-Corasick." << endl;
+#endif
 
     set<string> filtered_reads;
     map<int, vector<pair<int, string> > > vntr_filtered_reads;

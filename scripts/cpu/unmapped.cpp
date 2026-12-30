@@ -13,6 +13,7 @@
 #else
 #include <cram/cram.h>
 #endif
+#include <functional>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -59,7 +60,7 @@ class Records {
             for (;;) {
                 auto rec = cram_get_seq(fd);
                 if (!rec) {
-                    if (!cram_eof(fd)) throw std::runtime_error("Cannot decode CRAM record");
+                    if (cram_eof(fd) != 1) throw std::runtime_error("Cannot decode CRAM record");
                     return false;
                 }
                 // Retain sam_read1 for generated names, long names (the
@@ -92,7 +93,10 @@ struct Candidate {
     std::string sequence;
 };
 
-void flush_group(const std::string& name, const std::vector<Candidate>& group, Records& quals) {
+using ReadSink = std::function<void(const std::string&, int, const std::string&)>;
+
+void flush_group(const std::string& name, const std::vector<Candidate>& group,
+                 Records& quals, const ReadSink& emit) {
     const Candidate* chosen[3] = {};
     bool conflict = false;
     for (const auto& rec : group) {
@@ -111,9 +115,7 @@ void flush_group(const std::string& name, const std::vector<Candidate>& group, R
     }
     for (int part : {1, 2, 0}) {
         if (!chosen[part]) continue;
-        std::cout << '>' << name;
-        if (part) std::cout << '/' << part;
-        std::cout << '\n' << chosen[part]->sequence << '\n';
+        emit(name, part, chosen[part]->sequence);
     }
 }
 
@@ -132,11 +134,9 @@ std::string sequence(const bam1_t* read) {
 }
 } // namespace
 
-int main(int argc, char** argv) try {
-    if (argc != 3) return 2;
-    std::ios::sync_with_stdio(false);
-    Records bases(argv[1], argv[2], SAM_QNAME | SAM_FLAG | SAM_SEQ);
-    Records quals(argv[1], argv[2], SAM_FLAG | SAM_QUAL);
+void scan_unmapped(const char* path, const char* reference, const ReadSink& emit) {
+    Records bases(path, reference, SAM_QNAME | SAM_FLAG | SAM_SEQ);
+    Records quals(path, reference, SAM_FLAG | SAM_QUAL);
     std::vector<Candidate> group;
     std::string name;
     while (bases.next(true)) {
@@ -144,7 +144,7 @@ int main(int argc, char** argv) try {
         const auto flag = b->core.flag;
         if (!selected(flag)) continue;
         if (name != bam_get_qname(b)) {
-            flush_group(name, group, quals);
+            flush_group(name, group, quals, emit);
             group.clear();
             name = bam_get_qname(b);
         }
@@ -152,13 +152,25 @@ int main(int argc, char** argv) try {
         const int part = ends == BAM_FREAD1 ? 1 : ends == BAM_FREAD2 ? 2 : 0;
         group.push_back({bases.ordinal, part, sequence(b)});
     }
-    flush_group(name, group, quals);
-    std::cout.flush();
-    if (!std::cout) throw std::runtime_error("Cannot write FASTA output");
+    flush_group(name, group, quals, emit);
     if (std::getenv("ADVNTR_CPU_REPORT"))
         std::cerr << "CRAM records " << bases.ordinal << " quality cursor " << quals.ordinal << '\n';
+}
+
+#ifndef ADVNTR_STREAM
+int main(int argc, char** argv) try {
+    if (argc != 3) return 2;
+    std::ios::sync_with_stdio(false);
+    scan_unmapped(argv[1], argv[2], [](const std::string& name, int part, const std::string& seq) {
+        std::cout << '>' << name;
+        if (part) std::cout << '/' << part;
+        std::cout << '\n' << seq << '\n';
+    });
+    std::cout.flush();
+    if (!std::cout) throw std::runtime_error("Cannot write FASTA output");
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
 }
+#endif
