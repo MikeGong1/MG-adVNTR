@@ -4,9 +4,9 @@ message: |
   Bakhtiari et al. Targeted genotyping of variable number tandem repeats with adVNTR. Genome Research, 2018.
   https://doi.org/10.1101/gr.235119.118
 type: software
-title: "MGadVNTR"
+title: "MG-adVNTR"
 authors:
   - name: "MikeGong1"
-repository-code: "https://github.com/MikeGong1/MGadVNTR"
-commit: "508124cab8e92ae0f86dcc8b28a432d179d52753"
-url: "https://github.com/MikeGong1/MGadVNTR/tree/508124cab8e92ae0f86dcc8b28a432d179d52753"
+repository-code: "https://github.com/MikeGong1/MG-adVNTR"
+version: "1.0.0"
+url: "https://github.com/MikeGong1/MG-adVNTR/releases/tag/v1.0.0"

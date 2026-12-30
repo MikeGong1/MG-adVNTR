@@ -1,4 +1,4 @@
-# MGadVNTR
+# MG-adVNTR
 
 Optimize HMM decoding, model reuse and read filtering
 
